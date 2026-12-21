@@ -1,0 +1,832 @@
+--- a/brcmfmac/cfg80211.c
++++ b/brcmfmac/cfg80211.c
+@@ -1742,6 +1742,72 @@
+ 	return brcmf_set_wsec(ifp, pmk_data, pmk_len, 0);
+ }
+ 
++/* PATCHED for BCM43602 (MacBookPro14,2): self-heal for the firmware's
++ * first-load wedged-TX state. On a cold boot the firmware occasionally
++ * comes up with a dead transmit path: auth/join is issued but nothing
++ * reaches the AP, supplicant retries for ever, the CONNECTING sme-state
++ * never completes. The user-space workaround was a PCIe remove/rescan;
++ * the equivalent driver-side action is the full device reset (fw
++ * re-download) via brcmf_bus_reset(). A delayed work watches CONNECTING
++ * state: if it has not completed within 12 s, the device is reset and
++ * the connection attempt is reported failed so the supplicant retries
++ * against the freshly re-initialised firmware.
++ */
++#define BRCMF_WEDGE_TIMEOUT_MS	12000
++#define BRCMF_WEDGE_POLL_MS	3000
++
++static void brcmf_wedge_watchdog_worker(struct work_struct *work)
++{
++	struct brcmf_cfg80211_info *cfg = container_of(
++		to_delayed_work(work), struct brcmf_cfg80211_info,
++		wedge_watchdog);
++	struct brcmf_pub *drvr = cfg->pub;
++	struct brcmf_if *ifp = netdev_priv(cfg_to_ndev(cfg));
++
++	if (!ifp || !test_bit(BRCMF_VIF_STATUS_CONNECTING,
++			      &ifp->vif->sme_state)) {
++		/* not connecting — nothing to watch */
++		return;
++	}
++
++	if (time_before(jiffies, cfg->connect_started_jiffies +
++			msecs_to_jiffies(BRCMF_WEDGE_TIMEOUT_MS))) {
++		/* still within the grace period, re-arm */
++		schedule_delayed_work(&cfg->wedge_watchdog,
++				      msecs_to_jiffies(BRCMF_WEDGE_POLL_MS));
++		return;
++	}
++
++	/* CONNECTING for longer than the watchdog timeout: the firmware
++	 * wedged before completing auth. Re-initialise the device. This
++	 * is the programmatic equivalent of the PCIe remove/rescan + reload
++	 * ritual (brcmf_pcie_reset re-downloads the firmware).
++	 */
++	bphy_info_once(drvr,
++		       "BCM43602: association stuck >%dms — firmware TX wedge, performing device reset\n",
++		       BRCMF_WEDGE_TIMEOUT_MS);
++	/* report the attempt failed so the upper layers retry cleanly */
++	clear_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
++	cfg80211_connect_result(cfg_to_ndev(cfg)->ieee80211_ptr->netdev,
++				NULL, NULL, 0, NULL, 0,
++				WLAN_STATUS_UNSPECIFIED_FAILURE,
++				GFP_KERNEL);
++	/* reset after clearing state so the re-probe starts clean */
++	brcmf_bus_reset(drvr->bus_if);
++}
++
++static void brcmf_wedge_watchdog_arm(struct brcmf_cfg80211_info *cfg)
++{
++	cfg->connect_started_jiffies = jiffies;
++	schedule_delayed_work(&cfg->wedge_watchdog,
++			      msecs_to_jiffies(BRCMF_WEDGE_POLL_MS));
++}
++
++static void brcmf_wedge_watchdog_disarm(struct brcmf_cfg80211_info *cfg)
++{
++	cancel_delayed_work_sync(&cfg->wedge_watchdog);
++}
++
+ static void brcmf_link_down(struct brcmf_cfg80211_vif *vif, u16 reason,
+ 			    bool locally_generated)
+ {
+@@ -1768,6 +1834,8 @@
+ 					      locally_generated, GFP_KERNEL);
+ 	}
+ 	clear_bit(BRCMF_VIF_STATUS_CONNECTING, &vif->sme_state);
++	/* PATCHED for BCM43602: stop the wedged-TX watchdog */
++	brcmf_wedge_watchdog_disarm(cfg);
+ 	clear_bit(BRCMF_VIF_STATUS_EAP_SUCCESS, &vif->sme_state);
+ 	clear_bit(BRCMF_VIF_STATUS_ASSOC_SUCCESS, &vif->sme_state);
+ 	clear_bit(BRCMF_SCAN_STATUS_SUPPRESS, &cfg->scan_status);
+@@ -1808,6 +1876,8 @@
+ 	}
+ 
+ 	set_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
++	/* PATCHED for BCM43602: arm the wedged-TX watchdog (see worker) */
++	brcmf_wedge_watchdog_arm(cfg);
+ 
+ 	if (params->bssid)
+ 		brcmf_dbg(CONN, "BSSID: %pM\n", params->bssid);
+@@ -2332,7 +2402,7 @@
+ 	return type;
+ }
+ 
+-static void brcmf_set_join_pref(struct brcmf_if *ifp,
++static void __maybe_unused brcmf_set_join_pref(struct brcmf_if *ifp,
+ 				struct cfg80211_bss_selection *bss_select)
+ {
+ 	struct brcmf_pub *drvr = ifp->drvr;
+@@ -2442,6 +2512,10 @@
+ 		brcmf_dbg(TRACE, "Applied Vndr IEs for Assoc request\n");
+ 
+ 	set_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
++	/* PATCHED for BCM43602: arm the wedged-TX watchdog on the STA path
++	 * (mirrors join_ibss) so a stuck CONNECTING self-heals via bus reset.
++	 */
++	brcmf_wedge_watchdog_arm(cfg);
+ 
+ 	if (chan) {
+ 		cfg->channel =
+@@ -2487,50 +2561,37 @@
+ 		goto done;
+ 	}
+ 
+-	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_FWSUP)) {
+-		u32 akm = sme->crypto.n_akm_suites ? sme->crypto.akm_suites[0] : 0;
+-		bool is_sae_akm = akm == WLAN_AKM_SUITE_SAE ||
+-			akm == WLAN_AKM_SUITE_FT_OVER_SAE;
+-
+-		if (sme->crypto.psk && !is_sae_akm &&
+-		    profile->use_fwsup != BRCMF_PROFILE_FWSUP_SAE) {
+-			if (WARN_ON(profile->use_fwsup !=
+-				    BRCMF_PROFILE_FWSUP_NONE)) {
+-				err = -EINVAL;
+-				goto done;
+-			}
+-			brcmf_dbg(INFO, "using PSK offload\n");
+-			profile->use_fwsup = BRCMF_PROFILE_FWSUP_PSK;
+-		}
+-		if (profile->use_fwsup != BRCMF_PROFILE_FWSUP_NONE) {
+-			/* enable firmware supplicant for this interface */
+-			err = brcmf_fil_iovar_int_set(ifp, "sup_wpa", 1);
+-			if (err < 0) {
+-				bphy_err(drvr, "failed to enable fw supplicant\n");
+-				goto done;
+-			}
+-		} else {
+-			err = brcmf_fil_iovar_int_set(ifp, "sup_wpa", 0);
++	if (sme->crypto.psk &&
++	    profile->use_fwsup != BRCMF_PROFILE_FWSUP_SAE) {
++		if (WARN_ON(profile->use_fwsup != BRCMF_PROFILE_FWSUP_NONE)) {
++			err = -EINVAL;
++			goto done;
+ 		}
+-		if (profile->use_fwsup == BRCMF_PROFILE_FWSUP_PSK)
+-			err = brcmf_set_pmk(ifp, sme->crypto.psk,
+-					    BRCMF_WSEC_MAX_PSK_LEN);
+-		else if (profile->use_fwsup == BRCMF_PROFILE_FWSUP_SAE &&
+-			 sme->crypto.sae_pwd &&
+-			 brcmf_feat_is_enabled(ifp, BRCMF_FEAT_SAE)) {
+-			/* clean up user-space RSNE */
+-			if (brcmf_fil_iovar_data_set(ifp, "wpaie", NULL, 0)) {
+-				bphy_err(drvr, "failed to clean up user-space RSNE\n");
+-				goto done;
+-			}
+-			err = brcmf_fwvid_set_sae_password(ifp, &sme->crypto);
+-			if (!err && sme->crypto.psk)
+-				err = brcmf_set_pmk(ifp, sme->crypto.psk,
+-						    BRCMF_WSEC_MAX_PSK_LEN);
++		brcmf_dbg(INFO, "using PSK offload\n");
++		profile->use_fwsup = BRCMF_PROFILE_FWSUP_PSK;
++	}
++
++	/* PATCHED v2: Restore sup_wpa and PMK offload.
++	 * The Linux firmware is FullMAC — it handles the entire
++	 * association including WPA/EAPOL internally. It REQUIRES
++	 * sup_wpa=1 and the PMK to do the 4-way handshake.
++	 * macOS doesn't need this because its kext does WPA in host.
++	 */
++	if (sme->crypto.psk) {
++		profile->use_fwsup = BRCMF_PROFILE_FWSUP_PSK;
++		err = brcmf_fil_iovar_int_set(ifp, "sup_wpa", 1);
++		if (err < 0) {
++			bphy_err(drvr, "failed to enable fw supplicant\n");
++			goto done;
+ 		}
+-		if (err)
++		err = brcmf_set_pmk(ifp, sme->crypto.psk,
++				    BRCMF_WSEC_MAX_PSK_LEN);
++		if (err < 0) {
++			bphy_err(drvr, "failed to set PMK\n");
+ 			goto done;
++		}
+ 	}
++
+ 	/* Join with specific BSSID and cached SSID
+ 	 * If SSID is zero join based on BSSID only
+ 	 */
+@@ -2551,7 +2612,12 @@
+ 			  ext_join_params->ssid_le.SSID, ssid_len);
+ 
+ 	/* Set up join scan parameters */
+-	ext_join_params->scan_le.scan_type = -1;
++	/* PATCHED v9: Force passive scan. The firmware's active probe
++	 * request path is broken ("state down"). Passive scan relies on
++	 * AP beacons which are sent every ~100ms. Set longer dwell
++	 * time to ensure we hear at least one beacon.
++	 */
++	ext_join_params->scan_le.scan_type = 0;
+ 	ext_join_params->scan_le.home_time = cpu_to_le32(-1);
+ 
+ 	if (sme->bssid)
+@@ -2581,20 +2647,44 @@
+ 				    BRCMF_SCAN_JOIN_PROBE_INTERVAL_MS);
+ 	} else {
+ 		ext_join_params->scan_le.active_time = cpu_to_le32(-1);
+-		ext_join_params->scan_le.passive_time = cpu_to_le32(-1);
+-		ext_join_params->scan_le.nprobes = cpu_to_le32(-1);
++		/* PATCHED v9: Longer passive dwell time (200ms) to ensure
++		 * we hear at least one AP beacon during passive scan.
++		 */
++		ext_join_params->scan_le.passive_time = cpu_to_le32(200);
++		ext_join_params->scan_le.nprobes = cpu_to_le32(0);
+ 	}
+ 
+-	brcmf_set_join_pref(ifp, &sme->bss_select);
++	/* PATCHED v8: Restore join iovar WITH state fixes.
++	 * The join iovar has scan params the firmware needs to find the AP.
++	 * We add SET_INFRA + UP + chanspec(32-bit) before it.
++	 */
++	{
++		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_INFRA, 1);
++		if (err)
++			bphy_err(drvr, "BRCMF_C_SET_INFRA failed (%d)\n", err);
+ 
+-	err  = brcmf_fil_bsscfg_data_set(ifp, "join", ext_join_params,
+-					 join_params_size);
+-	kfree(ext_join_params);
+-	if (!err)
+-		/* This is it. join command worked, we are done */
++		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
++		if (err)
++			bphy_err(drvr, "BRCMF_C_UP failed (%d)\n", err);
++
++		if (chanspec) {
++			u32 chanspec_le32 = cpu_to_le32(chanspec);
++			err = brcmf_fil_iovar_data_set(ifp, "chanspec",
++						       &chanspec_le32,
++						       sizeof(chanspec_le32));
++			if (err)
++				bphy_err(drvr, "set chanspec failed (%d)\n", err);
++		}
++	}
++
++	err = brcmf_fil_bsscfg_data_set(ifp, "join", ext_join_params,
++					join_params_size);
++	if (err == 0)
+ 		goto done;
+ 
+-	/* join command failed, fallback to set ssid */
++	kfree(ext_join_params);
++
++	/* join failed, fallback to SET_SSID */
+ 	memset(&join_params, 0, sizeof(join_params));
+ 	join_params_size = sizeof(join_params.ssid_le);
+ 
+@@ -2617,8 +2707,11 @@
+ 		bphy_err(drvr, "BRCMF_C_SET_SSID failed (%d)\n", err);
+ 
+ done:
+-	if (err)
++	if (err) {
+ 		clear_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
++		/* PATCHED for BCM43602: stop the wedged-TX watchdog */
++		brcmf_wedge_watchdog_disarm(cfg);
++	}
+ 	brcmf_dbg(TRACE, "Exit\n");
+ 	return err;
+ }
+@@ -2640,6 +2733,8 @@
+ 
+ 	clear_bit(BRCMF_VIF_STATUS_CONNECTED, &ifp->vif->sme_state);
+ 	clear_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
++	/* PATCHED for BCM43602: stop the wedged-TX watchdog */
++	brcmf_wedge_watchdog_disarm(cfg);
+ 	clear_bit(BRCMF_VIF_STATUS_EAP_SUCCESS, &ifp->vif->sme_state);
+ 	clear_bit(BRCMF_VIF_STATUS_ASSOC_SUCCESS, &ifp->vif->sme_state);
+ 	cfg80211_disconnected(ndev, reason_code, NULL, 0, true, GFP_KERNEL);
+@@ -3756,6 +3851,8 @@
+ 	timer_setup(&cfg->escan_timeout, brcmf_escan_timeout, 0);
+ 	INIT_WORK(&cfg->escan_timeout_work,
+ 		  brcmf_cfg80211_escan_timeout_worker);
++	/* PATCHED for BCM43602: wedged-TX self-heal (see worker) */
++	INIT_DELAYED_WORK(&cfg->wedge_watchdog, brcmf_wedge_watchdog_worker);
+ }
+ 
+ static struct cfg80211_scan_request *
+@@ -6177,8 +6274,8 @@
+ 	}
+ 
+ 	if (event == BRCMF_E_SET_SSID && status != BRCMF_E_STATUS_SUCCESS) {
+-		brcmf_dbg(CONN, "Processing connecting & no network found\n");
+-		return true;
++		brcmf_dbg(CONN, "PATCHED: ignoring SET_SSID FAIL, letting supplicant retry\n");
++		return false;
+ 	}
+ 
+ 	if (event == BRCMF_E_PSK_SUP &&
+@@ -6504,12 +6601,13 @@
+ 	struct brcmf_cfg80211_profile *profile = &ifp->vif->profile;
+ 	struct brcmf_cfg80211_connect_info *conn_info = cfg_to_conn(cfg);
+ 	struct cfg80211_connect_resp_params conn_params;
+-	bool authorized;
+ 
+ 	brcmf_dbg(TRACE, "Enter\n");
+ 
+ 	if (test_and_clear_bit(BRCMF_VIF_STATUS_CONNECTING,
+ 			       &ifp->vif->sme_state)) {
++		/* PATCHED for BCM43602: stop the wedged-TX watchdog */
++		brcmf_wedge_watchdog_disarm(cfg);
+ 		memset(&conn_params, 0, sizeof(conn_params));
+ 		if (completed) {
+ 			brcmf_get_assoc_ies(cfg, ifp);
+@@ -6529,13 +6627,7 @@
+ 		conn_params.req_ie_len = conn_info->req_ie_len;
+ 		conn_params.resp_ie = conn_info->resp_ie;
+ 		conn_params.resp_ie_len = conn_info->resp_ie_len;
+-		authorized = completed &&
+-			     ((profile->use_fwsup == BRCMF_PROFILE_FWSUP_SAE) ||
+-			      (profile->use_fwsup == BRCMF_PROFILE_FWSUP_PSK));
+ 		cfg80211_connect_done(ndev, &conn_params, GFP_KERNEL);
+-		if (authorized)
+-			cfg80211_port_authorized(ndev, profile->bssid, NULL, 0,
+-						 GFP_KERNEL);
+ 		brcmf_dbg(CONN, "Report connect result - connection %s\n",
+ 			  completed ? "succeeded" : "failed");
+ 	}
+@@ -7054,10 +7146,18 @@
+ 	if (band)
+ 		for (i = 0; i < band->n_channels; i++)
+ 			band->channels[i].flags = IEEE80211_CHAN_DISABLED;
+-	band = wiphy->bands[NL80211_BAND_5GHZ];
+-	if (band)
+-		for (i = 0; i < band->n_channels; i++)
+-			band->channels[i].flags = IEEE80211_CHAN_DISABLED;
++	/* PATCHED for BCM43602 (MacBookPro14,2): the firmware's chanspecs
++	 * list has no 5G entries (CLM limitation), so do not wipe the 5G
++	 * band flags — brcmf_setup_wiphybands() registered the Apple-CLM
++	 * 5G channel set and it must survive this reset.
++	 */
++	if (drvr->bus_if->chip != BRCM_CC_43602_CHIP_ID) {
++		band = wiphy->bands[NL80211_BAND_5GHZ];
++		if (band)
++			for (i = 0; i < band->n_channels; i++)
++				band->channels[i].flags =
++						IEEE80211_CHAN_DISABLED;
++	}
+ 
+ 	total = le32_to_cpu(list->count);
+ 	if (total > BRCMF_MAX_CHANSPEC_LIST) {
+@@ -7393,6 +7493,18 @@
+ 	}
+ 	brcmf_dbg(INFO, "nchain=%d\n", nchain);
+ 
++	/* PATCHED for BCM43602 (MacBookPro14,2): the 7.35 firmware may not
++	 * report a 5G bw_cap (no 5G in its CLM); the silicon does 80MHz
++	 * (macOS: 11ac ch36-165). Force the 5G capability accordingly.
++	 */
++	if (drvr->bus_if->chip == BRCM_CC_43602_CHIP_ID &&
++	    !(bw_cap[NL80211_BAND_5GHZ] & WLC_BW_80MHZ_BIT)) {
++		bw_cap[NL80211_BAND_5GHZ] |= WLC_BW_40MHZ_BIT |
++					     WLC_BW_80MHZ_BIT;
++		bphy_info_once(drvr,
++			       "BCM43602: forced 5G bw_cap 40/80MHz (Apple CLM)\n");
++	}
++
+ 	err = brcmf_construct_chaninfo(cfg, bw_cap);
+ 	if (err) {
+ 		bphy_err(drvr, "brcmf_construct_chaninfo failed (%d)\n", err);
+@@ -7800,6 +7912,35 @@
+ 		wiphy_ext_feature_set(wiphy,
+ 				      NL80211_EXT_FEATURE_DFS_OFFLOAD);
+ 
++	/* PATCHED for BCM43602 (MacBookPro14,2): the 7.35 firmware's CLM
++	 * has no 5GHz chanspecs, so GET_BANDLIST reports only the 2G band
++	 * and Band-2 never gets registered. The silicon is dual-band
++	 * (macOS runs 11ac on ch36-165). Register the 5G band ourselves
++	 * using the channel set legalized by Apple's CLM 8.6.14
++	 * (extracted from AirPortBrcmNIC: 36-48, 52-64, 100-140, 149-165;
++	 * weather channels 50/114/130/138/163 excluded at runtime).
++	 */
++	if (!wiphy->bands[NL80211_BAND_5GHZ] &&
++	    drvr->bus_if->chip == BRCM_CC_43602_CHIP_ID) {
++		band = kmemdup(&__wl_band_5ghz, sizeof(__wl_band_5ghz),
++			       GFP_KERNEL);
++		if (!band)
++			return -ENOMEM;
++
++		band->channels = kmemdup(&__wl_5ghz_channels,
++					 sizeof(__wl_5ghz_channels),
++					 GFP_KERNEL);
++		if (!band->channels) {
++			kfree(band);
++			return -ENOMEM;
++		}
++
++		band->n_channels = ARRAY_SIZE(__wl_5ghz_channels);
++		wiphy->bands[NL80211_BAND_5GHZ] = band;
++		wiphy_info(wiphy,
++			   "BCM43602: firmware reports no 5G band (CLM limitation), registered Apple-CLM channel set\n");
++	}
++
+ 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_CQM_RSSI_LIST);
+ 
+ 	wiphy_read_of_freq_limits(wiphy);
+@@ -8279,6 +8420,16 @@
+ 	if (req->alpha2[0] == '0' && req->alpha2[1] == '0')
+ 		return;
+ 
++	/* PATCHED for BCM43602 (MacBook Pro 14,2): pushing a country
++	 * iovar to the fw on COUNTRY_IE-initiated changes makes the
++	 * 7.35.177.61 fullmac fw deauth the active connection
++	 * (reason=0) right after association. The fw's country is
++	 * already correct from its embedded vars; only honor explicit
++	 * user/core changes.
++	 */
++	if (req->initiator == NL80211_REGDOM_SET_BY_COUNTRY_IE)
++		return;
++
+ 	/* ignore non-ISO3166 country codes */
+ 	for (i = 0; i < 2; i++)
+ 		if (req->alpha2[i] < 'A' || req->alpha2[i] > 'Z') {
+@@ -8402,6 +8553,14 @@
+ 	brcmf_dbg(INFO, "Registering custom regulatory\n");
+ 	wiphy->reg_notifier = brcmf_cfg80211_reg_notifier;
+ 	wiphy->regulatory_flags |= REGULATORY_CUSTOM_REG;
++
++	/* PATCHED for BCM43602 (MacBook Pro 14,2): processing the AP's
++	 * country IE triggers a regdom change right after association,
++	 * which makes the 7.35.177.61 fw deauth (reason=0) while the
++	 * kernel's world-regdom phase marks ch12 passive. The fw's
++	 * country is fixed by its embedded vars — ignore beacon IEs.
++	 */
++	wiphy->regulatory_flags |= REGULATORY_COUNTRY_IE_IGNORE;
+ 	wiphy_apply_custom_regulatory(wiphy, &brcmf_regdom);
+ 
+ 	/* firmware defaults to 40MHz disabled in 2G band. We signal
+@@ -8524,6 +8683,7 @@
+ 	wiphy_unregister(cfg->wiphy);
+ 	wl_deinit_priv(cfg);
+ 	cancel_work_sync(&cfg->escan_timeout_work);
++	cancel_delayed_work_sync(&cfg->wedge_watchdog);
+ 	brcmf_free_wiphy(cfg->wiphy);
+ 	kfree(cfg);
+ }
+--- a/brcmfmac/cfg80211.h
++++ b/brcmfmac/cfg80211.h
+@@ -390,6 +390,9 @@
+ 	struct escan_info escan_info;
+ 	struct timer_list escan_timeout;
+ 	struct work_struct escan_timeout_work;
++	/* PATCHED for BCM43602: wedged-TX self-heal (see brcmf_wedge_watchdog) */
++	struct delayed_work wedge_watchdog;
++	unsigned long connect_started_jiffies;
+ 	struct list_head vif_list;
+ 	struct brcmf_cfg80211_vif_event vif_event;
+ 	struct completion vif_disabled;
+--- a/brcmfmac/chip.c
++++ b/brcmfmac/chip.c
+@@ -1330,10 +1330,25 @@
+ 	/* Disable the cores only and let the firmware enable them.
+ 	 * Releasing reset ourselves breaks BCM4387 in weird ways.
+ 	 */
+-	for (i = 0; (core = brcmf_chip_get_d11core(&chip->pub, i)); i++)
+-		brcmf_chip_coredisable(core, D11_BCMA_IOCTL_PHYRESET |
+-				       D11_BCMA_IOCTL_PHYCLOCKEN,
+-				       D11_BCMA_IOCTL_PHYCLOCKEN);
++	for (i = 0; (core = brcmf_chip_get_d11core(&chip->pub, i)); i++) {
++		if (chip->pub.chip == BRCM_CC_43602_CHIP_ID) {
++			/* PATCHED for BCM43602 (MacBook Pro 14,2):
++			 * Two-stage corereset with Apple-derived SICF
++			 * flags (DTrace of working macOS driver).
++			 */
++			brcmf_chip_resetcore(core,
++				D11_BCMA_IOCTL_PHYRESET |
++				D11_BCMA_IOCTL_PHYCLOCKEN,
++				0x3e2, 0x3e2);
++			brcmf_chip_resetcore(core,
++				D11_BCMA_IOCTL_PHYCLOCKEN,
++				0x3e5, 0x3e5);
++		} else {
++			brcmf_chip_coredisable(core, D11_BCMA_IOCTL_PHYRESET |
++					       D11_BCMA_IOCTL_PHYCLOCKEN,
++					       D11_BCMA_IOCTL_PHYCLOCKEN);
++		}
++	}
+ }
+ 
+ static bool brcmf_chip_cr4_set_active(struct brcmf_chip_priv *chip, u32 rstvec)
+--- a/brcmfmac/common.c
++++ b/brcmfmac/common.c
+@@ -359,6 +359,19 @@
+ 		goto done;
+ 	}
+ 
++	/* PATCHED: Send autocountry and ccode_pr_2g during preinit.
++	 * macOS sends these before association. autocountry=0 enables
++	 * default country mode. ccode_pr_2g=1 enables 2.4GHz country
++	 * code prefix. Errors are non-fatal.
++	 */
++	err = brcmf_fil_iovar_int_set(ifp, "autocountry", 0);
++	if (err < 0)
++		brcmf_dbg(TRACE, "autocountry set failed (%d), continuing\n", err);
++
++	err = brcmf_fil_iovar_int_set(ifp, "ccode_pr_2g", 1);
++	if (err < 0)
++		brcmf_dbg(TRACE, "ccode_pr_2g set failed (%d), continuing\n", err);
++
+ 	/* query for 'ver' to get version info from firmware */
+ 	memset(buf, 0, sizeof(buf));
+ 	err = brcmf_fil_iovar_data_get(ifp, "ver", buf, sizeof(buf));
+--- a/brcmfmac/p2p.c
++++ b/brcmfmac/p2p.c
+@@ -994,7 +994,6 @@
+  * @channel: channel to stay on.
+  * @duration: time in ms to remain on channel.
+  * @cookie: cookie.
+- * @rx_addr: Address to match against the destination of received frames
+  */
+ int brcmf_p2p_remain_on_channel(struct wiphy *wiphy, struct wireless_dev *wdev,
+ 				struct ieee80211_channel *channel,
+--- a/brcmfmac/pcie.c
++++ b/brcmfmac/pcie.c
+@@ -1547,38 +1547,41 @@
+ 	return 0;
+ }
+ 
++/* Deferred PCI re-probe work: after a wedged-TX reset, run a full
++ * remove()+probe() to rebuild a clean PCI core state (the programmatic
++ * equivalent of the documented PCIe remove/rescan ritual). This must run
++ * deferred off the reset context (the wedge-watchdog worker) so teardown's
++ * cancel_delayed_work_sync() does not wait on the running worker, and it
++ * must not live in per-device structs (which brcmf_pcie_remove() frees).
++ * Only the PCI-core-owned pdev is captured. There is a single device
++ * (14e4:43ba), so a file-scope work + guard is sufficient.
++ */
++static struct work_struct brcmf_pcie_reprobe_work;
++static struct pci_dev *brcmf_pcie_reprobe_pdev;
++static atomic_t brcmf_pcie_reprobe_pending = ATOMIC_INIT(0);
++
++static void brcmf_pcie_schedule_reprobe(struct pci_dev *pdev);
++
+ static int brcmf_pcie_reset(struct device *dev)
+ {
+ 	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
+ 	struct brcmf_pciedev *buspub = bus_if->bus_priv.pcie;
+ 	struct brcmf_pciedev_info *devinfo = buspub->devinfo;
+-	struct brcmf_fw_request *fwreq;
+-	int err;
++	struct pci_dev *pdev = devinfo->pdev;
+ 
+ 	brcmf_pcie_intr_disable(devinfo);
+ 
+ 	brcmf_pcie_bus_console_read(devinfo, true);
+ 
+-	brcmf_detach(dev);
+-
+-	brcmf_pcie_release_irq(devinfo);
+-	brcmf_pcie_release_scratchbuffers(devinfo);
+-	brcmf_pcie_release_ringbuffers(devinfo);
+-	brcmf_pcie_reset_device(devinfo);
+-
+-	fwreq = brcmf_pcie_prepare_fw_request(devinfo);
+-	if (!fwreq) {
+-		dev_err(dev, "Failed to prepare FW request\n");
+-		return -ENOMEM;
+-	}
+-
+-	err = brcmf_fw_get_firmwares(dev, fwreq, brcmf_pcie_setup);
+-	if (err) {
+-		dev_err(dev, "Failed to prepare FW request\n");
+-		kfree(fwreq);
+-	}
++	/* Defer the full remove()+probe() to a dedicated work item rather
++	 * than re-downloading firmware in place: the in-place path left the
++	 * PCI core state inconsistent (module refcount -1, remove denied).
++	 * The remove()+probe() rebind is the programmatic equivalent of the
++	 * PCIe remove/rescan ritual and mirrors brcmf_pcie_pm_leave_D3().
++	 */
++	brcmf_pcie_schedule_reprobe(pdev);
+ 
+-	return err;
++	return 0;
+ }
+ 
+ static const struct brcmf_bus_ops brcmf_pcie_bus_ops = {
+@@ -2587,6 +2590,14 @@
+ 
+ 	brcmf_dbg(PCIE, "Enter\n");
+ 
++	/* A deferred wedge-reset re-probe may be pending; flush it so it
++	 * cannot race this teardown. Skip the flush when running inside the
++	 * re-probe worker itself (flush_work() would otherwise wait on the
++	 * running worker and deadlock).
++	 */
++	if (current_work() != &brcmf_pcie_reprobe_work)
++		flush_work(&brcmf_pcie_reprobe_work);
++
+ 	bus = dev_get_drvdata(&pdev->dev);
+ 	if (bus == NULL)
+ 		return;
+@@ -2630,6 +2641,56 @@
+ }
+ 
+ 
++static void brcmf_pcie_reprobe_worker(struct work_struct *work)
++{
++	struct pci_dev *pdev = brcmf_pcie_reprobe_pdev;
++	struct brcmf_bus *bus;
++	struct brcmf_pciedev_info *devinfo;
++	int err;
++
++	brcmf_pcie_reprobe_pdev = NULL;
++
++	if (!pdev)
++		goto out;
++
++	/* Mirror brcmf_pcie_pm_leave_D3(): detach the chip before the bus
++	 * teardown so brcmf_detach() does not touch a wedged/powered-down
++	 * chip, then run the full remove()+probe() to rebuild PCI state.
++	 */
++	bus = dev_get_drvdata(&pdev->dev);
++	if (bus) {
++		devinfo = bus->bus_priv.pcie->devinfo;
++		if (devinfo->ci) {
++			brcmf_chip_detach(devinfo->ci);
++			devinfo->ci = NULL;
++		}
++	}
++
++	brcmf_pcie_remove(pdev);
++
++	err = brcmf_pcie_probe(pdev, NULL);
++	if (err)
++		__brcmf_err(NULL, __func__,
++			    "re-probe after wedge reset failed, err=%d\n", err);
++
++out:
++	atomic_set(&brcmf_pcie_reprobe_pending, 0);
++}
++
++static void brcmf_pcie_schedule_reprobe(struct pci_dev *pdev)
++{
++	/* Guard against double-fire: at most one deferred re-probe in
++	 * flight. atomic_cmpxchg() rejects a concurrent schedule while a
++	 * re-probe is pending or running.
++	 */
++	if (atomic_cmpxchg(&brcmf_pcie_reprobe_pending, 0, 1))
++		return;
++
++	brcmf_pcie_reprobe_pdev = pdev;
++	queue_work(system_dfl_wq, &brcmf_pcie_reprobe_work);
++}
++
++
+ #ifdef CONFIG_PM
+ 
+ 
+@@ -2784,6 +2845,7 @@
+ int brcmf_pcie_register(void)
+ {
+ 	brcmf_dbg(PCIE, "Enter\n");
++	INIT_WORK(&brcmf_pcie_reprobe_work, brcmf_pcie_reprobe_worker);
+ 	return pci_register_driver(&brcmf_pciedrvr);
+ }
+ 
+@@ -2791,5 +2853,9 @@
+ void brcmf_pcie_exit(void)
+ {
+ 	brcmf_dbg(PCIE, "Enter\n");
++	/* Drain any pending wedge-reset re-probe before unregistering the
++	 * driver so a re-probe cannot race module unload.
++	 */
++	flush_work(&brcmf_pcie_reprobe_work);
+ 	pci_unregister_driver(&brcmf_pciedrvr);
+ }
+--- a/brcmfmac/tracepoint.h
++++ b/brcmfmac/tracepoint.h
+@@ -1,144 +1,9 @@
+-// SPDX-License-Identifier: ISC
+-/*
+- * Copyright (c) 2013 Broadcom Corporation
+- */
+-#if !defined(BRCMF_TRACEPOINT_H_) || defined(TRACE_HEADER_MULTI_READ)
+-#define BRCMF_TRACEPOINT_H_
++#ifndef _BRCMF_TRACEPOINT_H_
++#define _BRCMF_TRACEPOINT_H_
+ 
+-#include <linux/types.h>
+-#include <linux/tracepoint.h>
++static inline void trace_brcmf_dbg(int level, const char *fmt, ...) {}
++static inline void trace_brcmf_hexdump(void *data, size_t size) {}
++static inline void trace_brcmf_bcdchdr(void *h) {}
++static inline void trace_brcmf_sdpcm_hdr(int dir, void *h) {}
+ 
+-#ifndef CONFIG_BRCM_TRACING
+-
+-#undef TRACE_EVENT
+-#define TRACE_EVENT(name, proto, ...) \
+-static inline void trace_ ## name(proto) {}
+-
+-#undef DECLARE_EVENT_CLASS
+-#define DECLARE_EVENT_CLASS(...)
+-
+-#undef DEFINE_EVENT
+-#define DEFINE_EVENT(evt_class, name, proto, ...) \
+-static inline void trace_ ## name(proto) {}
+-
+-#endif /* CONFIG_BRCM_TRACING */
+-
+-#undef TRACE_SYSTEM
+-#define TRACE_SYSTEM	brcmfmac
+-
+-#define MAX_MSG_LEN		100
+-
+-#pragma GCC diagnostic push
+-#ifndef __clang__
+-#pragma GCC diagnostic ignored "-Wsuggest-attribute=format"
+-#endif
+-
+-TRACE_EVENT(brcmf_err,
+-	TP_PROTO(const char *func, struct va_format *vaf),
+-	TP_ARGS(func, vaf),
+-	TP_STRUCT__entry(
+-		__string(func, func)
+-		__vstring(msg, vaf->fmt, vaf->va)
+-	),
+-	TP_fast_assign(
+-		__assign_str(func);
+-		__assign_vstr(msg, vaf->fmt, vaf->va);
+-	),
+-	TP_printk("%s: %s", __get_str(func), __get_str(msg))
+-);
+-
+-TRACE_EVENT(brcmf_dbg,
+-	TP_PROTO(u32 level, const char *func, struct va_format *vaf),
+-	TP_ARGS(level, func, vaf),
+-	TP_STRUCT__entry(
+-		__field(u32, level)
+-		__string(func, func)
+-		__vstring(msg, vaf->fmt, vaf->va)
+-	),
+-	TP_fast_assign(
+-		__entry->level = level;
+-		__assign_str(func);
+-		__assign_vstr(msg, vaf->fmt, vaf->va);
+-	),
+-	TP_printk("%s: %s", __get_str(func), __get_str(msg))
+-);
+-
+-TRACE_EVENT(brcmf_hexdump,
+-	TP_PROTO(void *data, size_t len),
+-	TP_ARGS(data, len),
+-	TP_STRUCT__entry(
+-		__field(unsigned long, len)
+-		__field(unsigned long, addr)
+-		__dynamic_array(u8, hdata, len)
+-	),
+-	TP_fast_assign(
+-		__entry->len = len;
+-		__entry->addr = (unsigned long)data;
+-		memcpy(__get_dynamic_array(hdata), data, len);
+-	),
+-	TP_printk("hexdump [addr=%lx, length=%lu]", __entry->addr, __entry->len)
+-);
+-
+-TRACE_EVENT(brcmf_bcdchdr,
+-	TP_PROTO(void *data),
+-	TP_ARGS(data),
+-	TP_STRUCT__entry(
+-		__field(u8, flags)
+-		__field(u8, prio)
+-		__field(u8, flags2)
+-		__field(u32, siglen)
+-		__dynamic_array(u8, signal, *((u8 *)data + 3) * 4)
+-	),
+-	TP_fast_assign(
+-		__entry->flags = *(u8 *)data;
+-		__entry->prio = *((u8 *)data + 1);
+-		__entry->flags2 = *((u8 *)data + 2);
+-		__entry->siglen = *((u8 *)data + 3) * 4;
+-		memcpy(__get_dynamic_array(signal),
+-		       (u8 *)data + 4, __entry->siglen);
+-	),
+-	TP_printk("bcdc: prio=%d siglen=%d", __entry->prio, __entry->siglen)
+-);
+-
+-#ifndef SDPCM_RX
+-#define SDPCM_RX	0
+-#endif
+-#ifndef SDPCM_TX
+-#define SDPCM_TX	1
+ #endif
+-#ifndef SDPCM_GLOM
+-#define SDPCM_GLOM	2
+-#endif
+-
+-TRACE_EVENT(brcmf_sdpcm_hdr,
+-	TP_PROTO(u8 dir, void *data),
+-	TP_ARGS(dir, data),
+-	TP_STRUCT__entry(
+-		__field(u8, dir)
+-		__field(u16, len)
+-		__dynamic_array(u8, hdr, dir == SDPCM_GLOM ? 20 : 12)
+-	),
+-	TP_fast_assign(
+-		memcpy(__get_dynamic_array(hdr), data, dir == SDPCM_GLOM ? 20 : 12);
+-		__entry->len = *(u8 *)data | (*((u8 *)data + 1) << 8);
+-		__entry->dir = dir;
+-	),
+-	TP_printk("sdpcm: %s len %u, seq %d",
+-		  __entry->dir == SDPCM_RX ? "RX" : "TX",
+-		  __entry->len, ((u8 *)__get_dynamic_array(hdr))[4])
+-);
+-
+-#pragma GCC diagnostic pop
+-
+-#ifdef CONFIG_BRCM_TRACING
+-
+-#undef TRACE_INCLUDE_PATH
+-#define TRACE_INCLUDE_PATH .
+-#undef TRACE_INCLUDE_FILE
+-#define TRACE_INCLUDE_FILE tracepoint
+-
+-#include <trace/define_trace.h>
+-
+-#endif /* CONFIG_BRCM_TRACING */
+-
+-#endif /* BRCMF_TRACEPOINT_H_ */

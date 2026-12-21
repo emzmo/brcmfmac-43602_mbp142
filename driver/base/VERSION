@@ -1,0 +1,11 @@
+# brcmfmac-mbp142 base provenance
+# Unmodified Linux brcm80211 subtree this driver is patched against.
+# Source: kernel.org stable tree (point releases live in stable/linux.git,
+# not torvalds/linux.git — v7.3.6 is a stable tag).
+VERSION=v7.3.6
+TAG_OBJECT=85d16ac9f18cce70f9eed48301ab2f4e293ade9f
+COMMIT=1a0388846138eda9f6eb4258ff227a223afc2f52
+REPO=https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
+SUBTREE=drivers/net/wireless/broadcom/brcm80211
+TARBALL=https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/snapshot/linux-7.3.6.tar.gz
+FETCHED=2026-12-20

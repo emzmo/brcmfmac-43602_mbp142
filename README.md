@@ -21,25 +21,97 @@ patches applied to the embedded CLM data at offset 0x8A39C**:
 **2. A systemd boot guard** (`brcmfmac-wedge-recovery.service`) — 20s after
 boot, checks if wlan0 is connected. If not, performs the PCIe remove/rescan
 ritual automatically. Recovers the cold-boot TX wedge (caused by
-boardflags2=0x800002) in ~45s with no user intervention.
+boardflags2=0x800002) in ~45s with no user intervention. This is a
+**fallback**; the in-driver wedge watchdog (driver-side B4) is the primary
+self-heal.
 
-**3. The driver** — unchanged from v2 (DKMS brcmfmac-mbp142 1.0.0).
+**3. The driver** — a clean out-of-tree DKMS build (`brcmfmac-mbp142` 1.0.0)
+maintained as "base + patch + scaffolding" (see `driver/apply-patch.sh`).
 
 ## Quick start
 
 ```bash
-# one-command install
+# one-command install (menu-driven)
 sudo scripts/install.sh
-# or with debug logging:
-sudo scripts/install.sh --debug
+#   -> select "2. Install everything"
+
+# or, non-interactively:
+sudo scripts/install.sh --install --yes
 
 # reboot to activate
 sudo systemctl reboot
 
-# after reboot (~45s for boot guard), verify:
+# after reboot (~45s for the boot guard), verify:
 sudo scripts/verify.sh IE
 # expect: 6/6 PASS
 ```
+
+## The installer
+
+`scripts/install.sh` is a menu-driven, all-in-one installer with non-interactive
+flags. No flags → interactive menu:
+
+```
+  1. Check prerequisites
+  2. Install everything
+  3. Advanced options
+  4. Quit
+```
+
+`Advanced options` offers granular steps:
+
+```
+  1. Build & install driver only
+  2. Patch & install firmware only
+  3. Verify installation only
+  4. Install/remove boot guard
+  5. Uninstall driver + firmware
+  6. Back
+```
+
+### Non-interactive flags
+
+| Flag | Action |
+|---|---|
+| `--check` | Verify prerequisites (root, hardware, deps, firmware, driver, base-vs-kernel) |
+| `--install` | check → driver → firmware → boot guard → verify |
+| `--driver` | Build + install the DKMS driver only |
+| `--firmware` | Install firmware only |
+| `--verify` | Run `verify.sh` and report 6/6 |
+| `--bootguard` | Install the wedge-recovery boot guard |
+| `--uninstall` | Remove driver + firmware + config + boot guard |
+| `--yes` | Assume yes to all confirmation prompts |
+| `--debug` | Also write `debug=0x1F1000` modprobe conf |
+| `--rebuild-firmware` | Re-patch the `.bin` from pristine before installing |
+| `--dry-run` | Echo destructive commands instead of executing (also `DRY_RUN=1` env) |
+
+Example:
+
+```bash
+sudo scripts/install.sh --check                # prerequisites, read-only
+sudo scripts/install.sh --install --yes        # full install, unattended
+sudo scripts/install.sh --uninstall --yes      # remove everything
+```
+
+### Hybrid base-vs-kernel refresh
+
+The driver is pinned to a kernel base version (`driver/base/VERSION`). `--check`
+compares the pin to `uname -r`:
+
+- **Match** → nothing to do.
+- **Mismatch** → it reports the drift; if a network link is up it **offers** to
+  download the matching brcm80211 base from git.kernel.org and re-apply the
+  patch; if offline it **prints** the exact manual download/extract/re-pin
+  commands to run yourself.
+
+### Idempotency & safety
+
+- Re-running `--install` is safe: it detects an existing DKMS registration, an
+  already-enabled boot guard, and already-installed firmware.
+- Nothing is silently overwritten: the currently-installed firmware and module
+  are **backed up** (timestamped `.bak`) before any write to `/lib/firmware`,
+  DKMS, `/etc/modprobe.d`, or systemd.
+- Every destructive step asks for confirmation (or requires `--yes`).
 
 ## Rebuilding from the pristine blob
 
@@ -106,13 +178,23 @@ firmware/
   brcmfmac43602-pcie.bin.pristine  unmodified reference (for diffing)
   brcmfmac43602-pcie.txt           NVRAM — two-key 5G unlock
   SHA256SUMS                       integrity reference
-driver/                           full DKMS source tree (brcmfmac-mbp142 1.0.0)
+driver/                           base + patches + scaffolding (see apply-patch.sh)
+  base/                           pinned, unmodified brcm80211 subtree
+  patches/brcmfmac-mbp142.patch   the semantic diff
+  build/                          out-of-tree scaffolding (Kbuild, dkms.conf, …)
+  apply-patch.sh                  check → patch → scaffold
 scripts/
+  install.sh                      menu-driven, all-in-one installer (entry)
+  lib/common.sh                   colours, logging, root check, prompt/backup helpers
+  lib/check.sh                    prerequisites + hybrid base-vs-kernel refresh
+  lib/driver.sh                   apply-patch → dkms build/install → config
+  lib/firmware.sh                 verify + (re-patch or pre-patched) install
+  lib/verify.sh                   verify.sh wrapper (6/6 report)
+  lib/bootguard.sh                install/remove the systemd wedge-recovery service
+  lib/uninstall.sh                reverse the install
   patch-firmware.sh               build the .bin from pristine (+ CLM patches)
-  build-driver.sh                 dkms add/build/install helper
   verify.sh                       post-install verification battery
   brcmfmac-wedge-recovery.sh      boot guard script
-  install.sh                      one-command deploy
 INSTALL.md                        step-by-step fresh-install guide
 HISTORY-dev.md                    every change and its evidence
 ```

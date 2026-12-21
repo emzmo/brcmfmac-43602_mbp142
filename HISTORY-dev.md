@@ -92,7 +92,11 @@ while this one does not.
    list has no 5G entries), and 5G `bw_cap` is forced to 40/80 MHz.
 4. **pcie.c** — debugfs `dump_tcm`, `tcm_write`, `dump_core` for
    firmware-level diagnosis.
-5. **p2p.c/p2p.h** — kernel 7.2.x `remain_on_channel` API signature.
+5. **p2p.c** — cosmetic, no functional change: a single kernel-doc comment
+   line (`@rx_addr: …`) was removed from `p2p.c`. The `remain_on_channel`
+   API signature was already correct upstream (v7.2-rc7); no signature
+   change exists. (Note: building against kernel 7.3.x additionally requires
+   the cfg80211 `cookie` by-value adaptation — see §5.6 / A0.)
 6. **cfg80211.c (wedge self-heal)** — delayed-work watchdog: if the STA
    CONNECTING state does not complete within 12 s, the firmware device is
    reset (fw re-download via the bus reset op — the programmatic
@@ -104,6 +108,15 @@ while this one does not.
    false fires over dozens of reload cycles), 20/20 pings after every run.
 7. **Kbuild** — DEBUG/CONFIG_BRCMDBG on; PCIe-only build (SDIO/USB stubbed),
    WCC vendor plugin only.
+8. **common.c** — `autocountry=0` + `ccode_pr_2g=1` set during preinit
+   (`brcmf_c_preinit_dcmds()`, after the cal-blob download). macOS sends
+   these before association: `autocountry=0` enables default country mode,
+   `ccode_pr_2g=1` enables the 2.4 GHz country-code prefix. Both are
+   non-fatal. Interacts with §5.2's country-IE fix. *(Documented
+   2026-12-19 — this change shipped without a HISTORY entry; confirmed
+   applied without error under the IE regdom with association + 5G intact.
+   Whether the iovars are strictly *required* vs redundant is an A/B
+   follow-up.)*
 
 ### Debug cleanup (2026-09-16)
 
@@ -228,7 +241,16 @@ remove denied). Only a full PCI remove/rescan or reboot recovers.
 
 **Conclusion**: the in-driver bus reset path is incomplete for this PCIe
 fullmac driver on 7.35 firmware. The watchdog detection works; the
-recovery doesn't. Reverted the driver patches.
+recovery doesn't.
+
+> **Correction (2026-12-19)**: "Reverted the driver patches" is imprecise.
+> Only the §13 *iteration* (cumulative connect-time tracking, `disarm()`
+> as a no-op) was reverted. The original §5.6 wedge watchdog — the
+> delayed-work watchdog whose worker calls `brcmf_bus_reset()` — **remains
+> present** in the shipped driver (cfg80211.c `brcmf_wedge_watchdog_worker`
+> / `_arm` / `_disarm`). The §13 conclusion above (that `bus_reset()` alone
+> is an incomplete recovery) stands and is the design constraint the B4
+> re-probe change fixes.
 
 ## 14. Systemd boot guard — auto-recovers wedge (2026-09-19)
 
@@ -248,6 +270,14 @@ Total recovery: ~45s. Fully automated, no user intervention.
 
 **Files**: `/usr/local/sbin/brcmfmac-wedge-recovery.sh`,
 `/etc/systemd/system/brcmfmac-wedge-recovery.service`.
+
+> **Reconciliation with the in-driver watchdog (2026-12-19, B5)**: the guard
+> is **KEPT** as a documented fallback, complementary to the B4 in-driver
+> watchdog. The in-driver watchdog covers "CONNECTING stuck >12 s" (it now
+> arms on the STA path and self-heals via a deferred PCI remove+re-probe);
+> the systemd guard covers the broader "not connected 20 s after boot"
+> state that may precede CONNECTING. Disabling the guard after B4 is proven
+> in the field is a separate follow-up decision, not done now.
 
 ## 15. Provenance (wifi_v3 additions)
 
